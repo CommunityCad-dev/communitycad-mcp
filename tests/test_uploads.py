@@ -417,17 +417,72 @@ async def test_add_files_wrong_type_or_count_refused_locally(run, api_mock, uplo
     no_requests(api_mock)
 
 
+def has_tags(*names):
+    return {"uuid": UUID, "license_name": "CC BY 4.0", "tags": list(names)}
+
+
 async def test_edit_model(run, api_mock, uploader):
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags("electrical", "opamp"))
     route = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
     out = await run.ok("edit_model", {"model_id": UUID, "visibility": "public", "license": "CC-BY-4.0", "tags": ["din"]})
-    assert json.loads(route.calls[0].request.content) == {"visibility": "public", "license": "CC-BY-4.0", "tags": ["din"]}
+    # The API replaces the whole tag set, so the new tag is sent alongside the existing ones.
+    assert json.loads(route.calls[0].request.content) == {
+        "visibility": "public",
+        "license": "CC-BY-4.0",
+        "tags": ["electrical", "opamp", "din"],
+    }
     assert out["changed"] == ["license", "tags", "visibility"] and out["license"] == "CC-BY-4.0"
+    assert out["tags"] == {"added": ["din"], "kept": ["electrical", "opamp"], "removed": []}
     assert "uploads_left_today" not in out
+
+
+async def test_tags_are_added_not_swapped(run, api_mock, uploader):
+    """Adding a tag must never drop the others: the common ask is "add this tag"."""
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags("electrical", "opamp"))
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+
+    out = await run.ok("edit_model", {"model_id": UUID, "tags": ["din"]})
+    assert json.loads(patch.calls[-1].request.content)["tags"] == ["electrical", "opamp", "din"]
+    assert out["tags"]["removed"] == []
+
+    # A tag that's already there, in any case, changes nothing and sends nothing.
+    sent = len(patch.calls)
+    out = await run.ok("edit_model", {"model_id": UUID, "tags": ["OPAMP"]})
+    assert len(patch.calls) == sent and out["changed"] == []
+    assert "already reads that way" in out["message"]
+
+
+async def test_replace_tags_removes_the_rest_and_says_so(run, api_mock, uploader):
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags("electrical", "opamp"))
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    out = await run.ok("edit_model", {"model_id": UUID, "tags": ["din"], "replace_tags": True})
+    assert json.loads(patch.calls[-1].request.content)["tags"] == ["din"]
+    assert out["tags"] == {"added": ["din"], "kept": [], "removed": ["electrical", "opamp"]}
+    assert "Removed electrical, opamp" in out["message"]
+
+
+async def test_tags_never_merged_blindly_when_the_model_cant_be_read(run, api_mock, uploader):
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(503)
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    err = await run.err("edit_model", {"model_id": UUID, "tags": ["din"]})
+    assert err["code"] == "upstream_unavailable" and not patch.called
+    # Replacing on purpose doesn't need the current tags, so it still goes through.
+    out = await run.ok("edit_model", {"model_id": UUID, "tags": ["din"], "replace_tags": True})
+    assert json.loads(patch.calls[-1].request.content)["tags"] == ["din"] and out["changed"] == ["tags"]
+
+
+async def test_too_many_tags_refused_before_sending(run, api_mock, uploader):
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags(*[f"t{i}" for i in range(18)]))
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    err = await run.err("edit_model", {"model_id": UUID, "tags": ["a", "b", "c"]})
+    assert err["code"] == "invalid_request" and "at most 20" in err["message"] and not patch.called
 
 
 async def test_edit_model_local_checks(run, api_mock, uploader):
     err = await run.err("edit_model", {"model_id": UUID})
     assert err["code"] == "invalid_request"
+    err = await run.err("edit_model", {"model_id": UUID, "replace_tags": True})
+    assert err["code"] == "invalid_request" and "tags" in err["message"]
     err = await run.err("edit_model", {"model_id": UUID, "description": "Short."})
     assert err["code"] == "documentation_missing"
     no_requests(api_mock)

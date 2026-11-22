@@ -30,6 +30,7 @@ from .tooling import titled_tool
 MAX_FILE_BYTES = 250 * 1024 * 1024
 MAX_IMAGES = 10
 MAX_DATASHEETS = 5
+MAX_TAGS = 20
 
 MODEL_TYPES = {
     "step", "stp", "stl", "obj", "3mf", "sldprt", "sldasm", "f3d", "fcstd",
@@ -137,6 +138,28 @@ def description_missing(description: str | None) -> list[str]:
     n = len((description or "").strip())
     least = rules().min_description
     return [] if n >= least else [f"description too short ({n} of {least} characters)"]
+
+
+def _tag_names(value: Any) -> list[str]:
+    """A model's tags as the API returns them: plain strings, or objects with a name."""
+    names = []
+    for tag in value or []:
+        name = (tag.get("name") or tag.get("slug")) if isinstance(tag, dict) else tag
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return names
+
+
+def _with_tags(current: list[str], wanted: list[str]) -> list[str]:
+    """The model's tags plus the wanted ones: order kept, no duplicates, ignoring case
+    so adding "PCB" to "pcb" doesn't produce both."""
+    tags = list(current)
+    seen = {t.casefold() for t in tags}
+    for tag in wanted:
+        if tag.casefold() not in seen:
+            seen.add(tag.casefold())
+            tags.append(tag)
+    return tags
 
 
 def documentation_error(missing: list[str], **extra: Any) -> CommunityCADError:
@@ -300,7 +323,7 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         is_mature: Annotated[bool, Field(description="18+ (adult content, firearms or firearm parts, graphic content). Always ask.")],
         image_paths: Annotated[list[str], Field(description="At least one picture of the part (JPEG, PNG, GIF or WebP).", max_length=MAX_IMAGES)],
         license: Annotated[str | None, Field(description="SPDX id the user chose, required for public: " + ", ".join(rules().licenses) + ".")] = None,
-        tags: Annotated[list[str] | None, Field(max_length=20)] = None,
+        tags: Annotated[list[str] | None, Field(max_length=MAX_TAGS)] = None,
         sourcing: Annotated[Literal["auto", "own", "none"] | None, Field(description="Where to buy it: auto (let the site find it), own (the user's links), none.")] = None,
         image_captions: Annotated[list[str] | None, Field(description="One caption per image, or none.")] = None,
         datasheet_paths: Annotated[list[str] | None, Field(description="PDF datasheets. Attach the part's datasheet when it has one.", max_length=MAX_DATASHEETS)] = None,
@@ -440,14 +463,51 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         title: Annotated[str | None, Field(min_length=3, max_length=200)] = None,
         description: Annotated[str | None, Field(max_length=5000)] = None,
         readme_markdown: Annotated[str | None, Field(description="The whole new README (same sections as upload_model).", max_length=100_000)] = None,
-        tags: Annotated[list[str] | None, Field(description="Replaces the tags.", max_length=20)] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(description="Tags to add. They're added to the model's existing tags, so send only the new ones. To remove a tag, send the full list you want to keep with replace_tags=true.", max_length=MAX_TAGS),
+        ] = None,
+        replace_tags: Annotated[
+            bool,
+            Field(description="True: `tags` becomes the model's whole tag list and anything not in it is removed. Only with the user's explicit yes to losing the others."),
+        ] = False,
         license: Annotated[str | None, Field(description="SPDX id the user chose: " + ", ".join(rules().licenses) + ".")] = None,
         visibility: Annotated[Visibility | None, Field(description="The user's choice.")] = None,
     ) -> dict:
         """Change details of the user's own model: title, description, README, tags, licence,
-        visibility. Only after the user's explicit yes to the exact change. Doesn't use an
-        upload. Nothing can be deleted with these tools."""
+        visibility. Only after the user's explicit yes to the exact change. Tags are added to
+        the ones already there; removing any needs replace_tags and the user's explicit yes.
+        Doesn't use an upload. Nothing can be deleted with these tools."""
         ref = model_ref(model_id)
+        if tags is None and replace_tags:
+            raise CommunityCADError(
+                "invalid_request", "replace_tags needs the `tags` list that should replace them."
+            )
+        if not any(v is not None for v in (title, description, readme_markdown, tags, visibility)) and not (
+            license or ""
+        ).strip():
+            raise CommunityCADError("invalid_request", "Nothing to change: pass at least one field.")
+
+        # Before anything is read or sent, so a refused edit changes nothing.
+        missing = (description_missing(description) if description is not None else []) + (
+            readme_missing(readme_markdown) if readme_markdown is not None else []
+        )
+        if missing:
+            raise documentation_error(missing)
+
+        model: dict[str, Any] | None = None
+        unreadable = False
+
+        async def current() -> dict[str, Any] | None:
+            """The model as it is now, read at most once. None when it can't be read."""
+            nonlocal model, unreadable
+            if model is None and not unreadable:
+                try:
+                    model = await api.model(ref)
+                except CommunityCADError:
+                    unreadable = True
+            return model
+
         body: dict[str, Any] = {}
         if title is not None:
             body["title"] = title.strip()
@@ -455,29 +515,66 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             body["description"] = description.strip()
         if readme_markdown is not None:
             body["readme_markdown"] = readme_markdown.strip()
-        if tags is not None:
-            body["tags"] = [t.strip() for t in tags if t.strip()]
         if license is not None and license.strip():
             body["license"] = license.strip()
         if visibility is not None:
             body["visibility"] = visibility
-        if not body:
-            raise CommunityCADError("invalid_request", "Nothing to change: pass at least one field.")
-        missing = (description_missing(description) if description is not None else []) + (
-            readme_missing(readme_markdown) if readme_markdown is not None else []
-        )
-        if missing:
-            raise documentation_error(missing)
+
+        # The API replaces the whole tag set, so the tags to keep are worked out here
+        # first: sending only the new ones would drop every tag the model already had.
+        tag_change: dict[str, list[str]] | None = None
+        if tags is not None:
+            wanted = [t.strip() for t in tags if t.strip()]
+            before = _tag_names((await current() or {}).get("tags"))
+            if replace_tags:
+                after = wanted
+            elif unreadable:
+                raise CommunityCADError(
+                    "upstream_unavailable",
+                    "Couldn't read the model's tags, and adding to tags that can't be read would "
+                    "drop the rest. Nothing was changed. Try again in a moment, or send the full "
+                    "list you want with replace_tags=true.",
+                )
+            else:
+                after = _with_tags(before, wanted)
+            if len(after) > MAX_TAGS:
+                raise CommunityCADError(
+                    "invalid_request",
+                    f"That would leave {len(after)} tags and a model can have at most {MAX_TAGS}. "
+                    "Nothing was changed. Add fewer, or send the full list you want with "
+                    "replace_tags=true.",
+                )
+            kept = {t.casefold() for t in after}
+            tag_change = {
+                "added": [t for t in after if t.casefold() not in {b.casefold() for b in before}],
+                "kept": [t for t in before if t.casefold() in kept],
+                "removed": [t for t in before if t.casefold() not in kept],
+            }
+            if after != before:
+                body["tags"] = after
+
         if visibility == "public" and "license" not in body:
-            try:
-                current = await api.model(ref)
-            except CommunityCADError:
-                current = None  # let the API decide
-            if current is not None and not current.get("license_name"):
+            now = await current()
+            if now is not None and not now.get("license_name"):  # unreadable: let the API decide
                 raise license_error()
+
+        url = settings.model_url(ref)
+        if not body:
+            return {
+                "page_url": url,
+                "changed": [],
+                **({"tags": tag_change} if tag_change else {}),
+                "message": f"Nothing needed changing; the model already reads that way: {url}.",
+            }
+
         data = await api.edit_model(ref, body)
         out = {k: data.get(k) for k in ("id", "uuid", "visibility", "license")}
-        out["page_url"] = page(data) or settings.model_url(ref)
+        out["page_url"] = page(data) or url
         out["changed"] = sorted(body)
-        out["message"] = f"Updated {', '.join(out['changed'])}: {out['page_url']}."
+        if tag_change:
+            out["tags"] = tag_change
+        note = ""
+        if tag_change and tag_change["removed"]:
+            note = f" Removed {', '.join(tag_change['removed'])}."
+        out["message"] = f"Updated {', '.join(out['changed'])}: {out['page_url']}.{note}"
         return {k: v for k, v in out.items() if v is not None}

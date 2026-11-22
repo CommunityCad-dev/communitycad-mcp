@@ -4,6 +4,15 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- `edit_model` no longer drops a model's other tags. Tags are added to the ones already on the model, so "add a tag" keeps the rest; the result lists which tags were added, kept and removed. Replacing the whole set still works, but only with the new `replace_tags`. When the current tags can't be read, adding fails instead of overwriting them.
+- READMEs with a section headed Measurements, Summary or Parts List were refused even though the site accepts them. All three now match, and headings are compared with emphasis markup and leading numbering removed, at any heading level and in any case.
+
+### Added
+
+- `edit_model` takes `replace_tags`: the given tags become the model's whole tag list and anything else is removed.
+
 ## [0.1.2] - 2026-11-15
 
 ### Removed

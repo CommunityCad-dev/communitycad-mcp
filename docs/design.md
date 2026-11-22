@@ -69,7 +69,7 @@ Need the `models:write` permission, asked for only when the user wants to upload
 - `upload_model`: a file or a folder (zipped, leaving out hidden files, virtualenvs, `node_modules` and caches), title, description, README, tags, visibility, licence, 18+ flag, sourcing, pictures and optional datasheets. Returns the page URL.
 - `upload_version`: a new file with notes on what changed, and a refreshed README when needed.
 - `add_images`, `add_datasheets`: pictures and PDF datasheets for the user's own model.
-- `edit_model`: title, description, README, tags, licence, visibility.
+- `edit_model`: title, description, README, tags, licence, visibility. The API replaces a model's whole tag set, so tags are read first and the new ones added to them; `replace_tags` sends the list as the whole set instead, and the result says which tags were added, kept and removed. Tags that can't be read aren't guessed at: adding to them fails rather than dropping them.
 
 Documentation is required and checked before anything is sent, with the same rules as the API, so a refused upload sends nothing and uses nothing: description at least 80 characters; README with What it is, Dimensions, How to use and Materials sections (about 400 characters or more); at least one picture; a licence the user chose for public models; version notes at least 20 characters. Files go to `POST /v1/uploads`, then to the storage URL it returns (without the API token), then the model route gets the tickets.
 
