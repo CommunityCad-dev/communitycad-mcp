@@ -105,6 +105,49 @@ def test_readme_rules():
     assert readme_missing(no_dims) == ["README section: Dimensions"]
 
 
+# The headings the API itself accepts for each section. Kept here, spelled out, as the
+# thing our own table is checked against: this client mirrors the API's rules so a
+# refusal can send nothing, and a mirror that drifts can only go wrong by refusing a
+# README the website accepts. If the API's list changes, this one changes and the test
+# below says exactly which heading we would now turn away.
+API_README_SECTIONS = {
+    "What it is": ("what it is", "overview", "about", "description", "introduction", "summary"),
+    "Dimensions": ("dimensions", "specifications", "specs", "size", "measurements"),
+    "How to use": ("how to use", "usage", "use", "printing", "print settings", "assembly", "mounting", "installation"),
+    "Materials": ("materials", "material", "hardware", "bill of materials", "bom", "parts list"),
+}
+
+
+def readme_with(section: str, heading: str) -> str:
+    """The good README, with one section's heading swapped for another wording."""
+    canonical = {"What it is": "## What it is", "Dimensions": "## Dimensions",
+                 "How to use": "## How to use", "Materials": "## Materials"}[section]
+    return README.replace(canonical, f"## {heading}")
+
+
+@pytest.mark.parametrize(
+    ("section", "heading"),
+    [(s, h) for s, headings in API_README_SECTIONS.items() for h in headings],
+)
+def test_every_heading_the_api_accepts_is_accepted_here(section, heading):
+    """No heading the website allows may be refused here."""
+    assert readme_missing(readme_with(section, heading)) == [], (
+        f"a README headed '## {heading}' for {section} is accepted by the API and refused here"
+    )
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["Measurements", "MEASUREMENTS", "**Measurements**", "2. Measurements", "_Measurements_",
+     "`Measurements`", "### Measurements", "2) **Measurements**"],
+)
+def test_heading_markup_case_and_numbering_do_not_matter(heading):
+    """Case, heading level, numbering and emphasis markup are stripped before matching,
+    the same as on the API's side."""
+    body = readme_with("Dimensions", heading).replace("## ### ", "### ")
+    assert readme_missing(body) == []
+
+
 async def test_missing_docs_fail_before_any_request(run, api_mock, uploader, files):
     err = await run.err(
         "upload_model",

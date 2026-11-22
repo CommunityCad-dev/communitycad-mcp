@@ -13,6 +13,7 @@ import os
 import re
 import tempfile
 import zipfile
+from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,9 +28,6 @@ from .errors import CommunityCADError
 from .tooling import titled_tool
 
 MAX_FILE_BYTES = 250 * 1024 * 1024
-MIN_DESCRIPTION = 80
-MIN_README = 400
-MIN_NOTES = 20
 MAX_IMAGES = 10
 MAX_DATASHEETS = 5
 
@@ -42,25 +40,74 @@ MODEL_TYPES = {
 IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
 DATASHEET_TYPES = {"pdf": "application/pdf"}
 
-# The licences the website's upload form offers (SPDX ids). The user picks one.
-LICENSES = {
-    "MIT": "MIT: permissive, minimal restrictions",
-    "Apache-2.0": "Apache 2.0: permissive, with a patent grant",
-    "GPL-3.0": "GPL v3: copyleft, derivatives must use the same licence",
-    "BSD-3-Clause": "BSD 3-Clause: permissive, no endorsement clause",
-    "CC-BY-4.0": "CC BY 4.0: free use with attribution (common for design files)",
-    "CC-BY-SA-4.0": "CC BY-SA 4.0: attribution and share-alike",
-    "CC0-1.0": "CC0: public domain dedication, no restrictions",
-}
 
-# README sections, by the words a heading may use for each.
-README_SECTIONS = {
-    "What it is": ("what it is", "what is it", "overview", "about", "description", "introduction"),
-    "Dimensions": ("dimension", "specification", "specs", "size"),
-    "How to use": ("how to use", "usage", "use", "printing", "print", "assembly", "assembling", "mounting", "install"),
-    "Materials": ("material", "hardware", "bill of materials", "bom"),
-}
+# -- upload rules -----------------------------------------------------------------------
+#
+# These mirror the API's own upload rules, so a refused upload sends nothing and uses
+# nothing. A mirror can only ever be wrong in the stricter direction -- refusing a model
+# the website would accept -- so nothing reads these tables directly: every check goes
+# through rules(). When the API serves its rules, rules() is the only place that changes.
+
+
+@dataclass(frozen=True)
+class UploadRules:
+    min_description: int
+    min_readme: int
+    min_notes: int
+    # Section name -> words a heading may use for it. Matched as substrings of a
+    # normalised heading, so a word here also covers its plural and any surrounding text.
+    readme_sections: Mapping[str, tuple[str, ...]]
+    # SPDX id -> what to tell the user about it. The user picks one; we never do.
+    licenses: Mapping[str, str]
+
+
+_LOCAL_RULES = UploadRules(
+    min_description=80,
+    min_readme=400,
+    min_notes=20,
+    readme_sections={
+        "What it is": ("what it is", "what is it", "overview", "about", "description", "introduction", "summary"),
+        "Dimensions": ("dimension", "specification", "specs", "size", "measurement"),
+        "How to use": ("how to use", "usage", "use", "printing", "print", "assembly", "assembling", "mounting", "install"),
+        "Materials": ("material", "hardware", "bill of materials", "bom", "parts list"),
+    },
+    licenses={
+        "MIT": "MIT: permissive, minimal restrictions",
+        "Apache-2.0": "Apache 2.0: permissive, with a patent grant",
+        "GPL-3.0": "GPL v3: copyleft, derivatives must use the same licence",
+        "BSD-3-Clause": "BSD 3-Clause: permissive, no endorsement clause",
+        "CC-BY-4.0": "CC BY 4.0: free use with attribution (common for design files)",
+        "CC-BY-SA-4.0": "CC BY-SA 4.0: attribution and share-alike",
+        "CC0-1.0": "CC0: public domain dedication, no restrictions",
+    },
+)
+
+
+def rules() -> UploadRules:
+    """The rules an upload is checked against.
+
+    The one swap point: when the API serves its own upload rules, fetch them here and
+    fall back to the local tables, and every check follows without further change.
+    """
+    return _LOCAL_RULES
+
+
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.M)
+_MARKUP = re.compile(r"[*_`]+")
+_NUMBERING = re.compile(r"^\d+\s*[.)\-:]*\s*")
+
+
+def _headings(text: str) -> list[str]:
+    """Headings of any level, lowercased, with emphasis markup and leading numbering
+    taken out -- so `## **2. Measurements**` matches the same as `## Measurements`, the
+    way the API matches them. Being lenient here is deliberate: this check must never
+    refuse a heading the website accepts."""
+    found = []
+    for raw in _HEADING.findall(text):
+        heading = _NUMBERING.sub("", _MARKUP.sub("", raw).lower().strip())
+        found.append(heading.strip())
+    return found
+
 
 # Never put these in a zipped folder.
 SKIP_DIRS = {".venv", "venv", "node_modules", "__pycache__"}
@@ -71,23 +118,25 @@ SKIP_DIRS = {".venv", "venv", "node_modules", "__pycache__"}
 
 def readme_missing(readme: str | None) -> list[str]:
     """What the README lacks, in the API's wording. Empty when it passes."""
+    r = rules()
     text = (readme or "").strip()
     if not text:
         return ["README"]
-    headings = [h.lower() for h in _HEADING.findall(text)]
+    headings = _headings(text)
     missing = [
         f"README section: {name}"
-        for name, words in README_SECTIONS.items()
+        for name, words in r.readme_sections.items()
         if not any(w in h for h in headings for w in words)
     ]
-    if len(text) < MIN_README:
-        missing.append(f"README too short ({len(text)} of {MIN_README} characters)")
+    if len(text) < r.min_readme:
+        missing.append(f"README too short ({len(text)} of {r.min_readme} characters)")
     return missing
 
 
 def description_missing(description: str | None) -> list[str]:
     n = len((description or "").strip())
-    return [] if n >= MIN_DESCRIPTION else [f"description too short ({n} of {MIN_DESCRIPTION} characters)"]
+    least = rules().min_description
+    return [] if n >= least else [f"description too short ({n} of {least} characters)"]
 
 
 def documentation_error(missing: list[str], **extra: Any) -> CommunityCADError:
@@ -106,7 +155,7 @@ def license_error() -> CommunityCADError:
         "license_required",
         "A public model needs a licence, and the user must choose it. Show them the options in "
         "`licenses` and ask; don't pick one for them. Nothing was uploaded.",
-        licenses=LICENSES,
+        licenses=rules().licenses,
     )
 
 
@@ -242,15 +291,15 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
     async def upload_model(
         path: Annotated[str, Field(description="The CAD file, or a folder to upload as a ZIP (hidden files, .venv, node_modules and __pycache__ are left out).")],
         title: Annotated[str, Field(min_length=3, max_length=200)],
-        description: Annotated[str, Field(description=f"What the part is, at least {MIN_DESCRIPTION} characters, from what the user and the CAD say.", max_length=5000)],
+        description: Annotated[str, Field(description=f"What the part is, at least {rules().min_description} characters, from what the user and the CAD say.", max_length=5000)],
         readme_markdown: Annotated[
             str,
-            Field(description=f"Markdown with the sections What it is, Dimensions, How to use and Materials (at least ~{MIN_README} characters). Never invent dimensions.", max_length=100_000),
+            Field(description=f"Markdown with the sections What it is, Dimensions, How to use and Materials (at least ~{rules().min_readme} characters). Never invent dimensions.", max_length=100_000),
         ],
         visibility: Annotated[Visibility, Field(description="The user's choice. Always ask.")],
         is_mature: Annotated[bool, Field(description="18+ (adult content, firearms or firearm parts, graphic content). Always ask.")],
         image_paths: Annotated[list[str], Field(description="At least one picture of the part (JPEG, PNG, GIF or WebP).", max_length=MAX_IMAGES)],
-        license: Annotated[str | None, Field(description="SPDX id the user chose, required for public: " + ", ".join(LICENSES) + ".")] = None,
+        license: Annotated[str | None, Field(description="SPDX id the user chose, required for public: " + ", ".join(rules().licenses) + ".")] = None,
         tags: Annotated[list[str] | None, Field(max_length=20)] = None,
         sourcing: Annotated[Literal["auto", "own", "none"] | None, Field(description="Where to buy it: auto (let the site find it), own (the user's links), none.")] = None,
         image_captions: Annotated[list[str] | None, Field(description="One caption per image, or none.")] = None,
@@ -309,7 +358,7 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
     async def upload_version(
         model_id: Annotated[str, Field(description="The user's own model (id or page URL).")],
         path: Annotated[str, Field(description="The new CAD file, or a folder to upload as a ZIP.")],
-        notes: Annotated[str, Field(description=f"What changed, at least {MIN_NOTES} characters.", max_length=5000)],
+        notes: Annotated[str, Field(description=f"What changed, at least {rules().min_notes} characters.", max_length=5000)],
         readme_markdown: Annotated[
             str | None,
             Field(description="The refreshed README (same sections as upload_model). Send it when dimensions or usage changed.", max_length=100_000),
@@ -320,8 +369,9 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         Nothing is sent when the notes or README fall short."""
         ref = model_ref(model_id)
         missing = []
-        if len(notes.strip()) < MIN_NOTES:
-            missing.append(f"version notes too short ({len(notes.strip())} of {MIN_NOTES} characters)")
+        least = rules().min_notes
+        if len(notes.strip()) < least:
+            missing.append(f"version notes too short ({len(notes.strip())} of {least} characters)")
         if readme_markdown is not None:
             missing += readme_missing(readme_markdown)
         if missing:
@@ -391,7 +441,7 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         description: Annotated[str | None, Field(max_length=5000)] = None,
         readme_markdown: Annotated[str | None, Field(description="The whole new README (same sections as upload_model).", max_length=100_000)] = None,
         tags: Annotated[list[str] | None, Field(description="Replaces the tags.", max_length=20)] = None,
-        license: Annotated[str | None, Field(description="SPDX id the user chose: " + ", ".join(LICENSES) + ".")] = None,
+        license: Annotated[str | None, Field(description="SPDX id the user chose: " + ", ".join(rules().licenses) + ".")] = None,
         visibility: Annotated[Visibility | None, Field(description="The user's choice.")] = None,
     ) -> dict:
         """Change details of the user's own model: title, description, README, tags, licence,

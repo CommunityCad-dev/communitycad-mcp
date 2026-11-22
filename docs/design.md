@@ -73,6 +73,8 @@ Need the `models:write` permission, asked for only when the user wants to upload
 
 Documentation is required and checked before anything is sent, with the same rules as the API, so a refused upload sends nothing and uses nothing: description at least 80 characters; README with What it is, Dimensions, How to use and Materials sections (about 400 characters or more); at least one picture; a licence the user chose for public models; version notes at least 20 characters. Files go to `POST /v1/uploads`, then to the storage URL it returns (without the API token), then the model route gets the tickets.
 
+Each section accepts the same wordings the API accepts — Dimensions also matches Specifications, Specs, Size or Measurements, and so on — at any heading level, in any case, and through numbering or emphasis markup. These rules mirror the API's, which means the mirror can only ever be wrong by refusing a model the website would accept, so every check reads them through one accessor (`rules()`), the local tables are checked against the API's list by a test, and when `/v1` serves its own upload rules that accessor is the only thing that changes.
+
 ### Resources and prompts
 - Resources: `communitycad://model/{id}/readme`, `communitycad://model/{id}/datasheet/{n}`.
 - Prompts: `find-a-part`, `review-a-model`.
