@@ -6,6 +6,7 @@ CommunityCADError and the tool reports it.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
@@ -59,6 +60,13 @@ class ApiClient:
     @property
     def signed_in(self) -> bool:
         return self._token_getter() is not None
+
+    @property
+    def token_fingerprint(self) -> str | None:
+        """A short one-way id for the current sign-in, for keying per-account caches.
+        Never the token itself, so it is safe to hold in memory beside cached data."""
+        token = self._token_getter()
+        return hashlib.sha256(token.encode()).hexdigest()[:16] if token else None
 
     def forget_token(self, token: str) -> None:
         """The API refused this saved token: forget it and note it for the tool result."""
@@ -204,6 +212,10 @@ class ApiClient:
     def stream_file(self, url: str):
         """Stream a presigned file URL (no API token is sent)."""
         return self._files.stream("GET", url)
+
+    async def upload_rules(self) -> dict[str, Any]:
+        """What a complete model needs, as the API itself enforces it. Needs a token."""
+        return await self._json("GET", "/models/rules", signed_out_retry=False)
 
     # -- uploads (need models:write) -------------------------------------------
 

@@ -1,8 +1,8 @@
 """Upload tools: new models, new versions, images, datasheets and detail edits.
 
-Everything is checked here before any file is staged, with the same
-documentation rules the API applies, so a refused upload sends nothing and
-doesn't use one of the day's uploads. Files go to the API's staging route,
+Everything is checked here before any file is staged, against the rules the API
+itself serves (falling back to the mirrored copy below), so a refused upload
+stages nothing. Files go to the API's staging route,
 then straight to the storage URL it returns (without the API token), then
 the model route gets the staged tickets.
 """
@@ -45,10 +45,12 @@ DATASHEET_TYPES = {"pdf": "application/pdf"}
 
 # -- upload rules -----------------------------------------------------------------------
 #
-# These mirror the API's own upload rules, so a refused upload sends nothing and uses
-# nothing. A mirror can only ever be wrong in the stricter direction -- refusing a model
-# the website would accept -- so nothing reads these tables directly: every check goes
-# through rules(). When the API serves its rules, rules() is the only place that changes.
+# Checked before anything is sent, so a refused upload sends nothing and uses nothing.
+# The API serves its own rules at GET /v1/models/rules and live_rules() prefers them;
+# the tables below are the fallback for when they can't be read, and the source for the
+# tool descriptions, which are built at startup before anyone is signed in. A fallback
+# that disagrees can only be wrong by refusing a model the website would accept, so it
+# is deliberately the more lenient of the two wherever they differ.
 
 
 @dataclass(frozen=True)
@@ -56,17 +58,22 @@ class UploadRules:
     min_description: int
     min_readme: int
     min_notes: int
+    min_images: int
     # Section name -> words a heading may use for it. Matched as substrings of a
     # normalised heading, so a word here also covers its plural and any surrounding text.
     readme_sections: Mapping[str, tuple[str, ...]]
     # SPDX id -> what to tell the user about it. The user picks one; we never do.
     licenses: Mapping[str, str]
+    # Which sourcing choices the signed-in account may use. Empty means unknown, so
+    # offer what the tool declares and let the API refuse what the account can't have.
+    sourcing_choices: tuple[str, ...] = ()
 
 
 _LOCAL_RULES = UploadRules(
     min_description=80,
     min_readme=400,
     min_notes=20,
+    min_images=1,
     readme_sections={
         "What it is": ("what it is", "what is it", "overview", "about", "description", "introduction", "summary"),
         "Dimensions": ("dimension", "specification", "specs", "size", "measurement"),
@@ -86,12 +93,71 @@ _LOCAL_RULES = UploadRules(
 
 
 def rules() -> UploadRules:
-    """The rules an upload is checked against.
+    """The mirrored rules, with no API call.
 
-    The one swap point: when the API serves its own upload rules, fetch them here and
-    fall back to the local tables, and every check follows without further change.
+    Used where there can't be one: the tool descriptions are built when the server
+    starts, before any request and while the user may still be signed out, so the
+    numbers an agent reads come from here. The checks themselves use live_rules().
     """
     return _LOCAL_RULES
+
+
+# Live rules per account. `sourcing_choices` depends on who is asking, so these are
+# never shared between sign-ins; the key is a one-way fingerprint, never the token.
+_LIVE_RULES: dict[str, UploadRules] = {}
+
+
+def _parsed_rules(data: Mapping[str, Any]) -> UploadRules:
+    """The API's rules response. Raises if it isn't the shape we know, and the caller
+    falls back to the mirror rather than enforcing something half-read."""
+    local = rules()
+    sections: dict[str, tuple[str, ...]] = {}
+    for section in data["readme_sections"]:
+        name, headings = section["name"], section["accepted_headings"]
+        if not isinstance(name, str) or not headings:
+            raise ValueError("a README section arrived without a name or headings")
+        # Union with the mirror, never a replacement. The API's wordings are canonical
+        # ("dimensions"); ours are deliberately shorter so they also match a singular
+        # heading. Taking both can only accept more, and accepting more than the API
+        # does costs a clear refusal from it, while accepting less refuses uploads the
+        # website takes -- the failure this mirror has already caused once.
+        words = tuple(str(h).lower() for h in headings)
+        sections[name] = words + tuple(w for w in local.readme_sections.get(name, ()) if w not in words)
+    if not sections:
+        raise ValueError("no README sections in the rules")
+    licenses = {spdx: local.licenses.get(spdx, spdx) for spdx in data["licenses"]}
+    if not licenses:
+        raise ValueError("no licences in the rules")
+    return UploadRules(
+        min_description=int(data["min_description_chars"]),
+        min_readme=int(data["min_readme_chars"]),
+        min_notes=int(data["min_version_notes_chars"]),
+        min_images=int(data["min_images"]),
+        readme_sections=sections,
+        licenses=licenses,
+        sourcing_choices=tuple(str(c) for c in data.get("sourcing_choices") or ()),
+    )
+
+
+async def live_rules(api: ApiClient) -> UploadRules:
+    """The rules the API itself enforces, falling back to the mirror.
+
+    Never raises and never blocks an upload: if the rules can't be read -- signed out,
+    offline, or a response we don't recognise -- the mirror decides, and the API has the
+    last word anyway when the upload is submitted.
+    """
+    fingerprint = api.token_fingerprint
+    if fingerprint is None:
+        return rules()  # the endpoint needs a token
+    if fingerprint not in _LIVE_RULES:
+        try:
+            _LIVE_RULES[fingerprint] = _parsed_rules(await api.upload_rules())
+        except Exception:  # noqa: BLE001 -- see below
+            # Deliberately everything. These rules only decide which of two agreeing
+            # tables is used; nothing about reading them is worth failing an upload
+            # the user asked for, and the API checks again when it is submitted.
+            return rules()
+    return _LIVE_RULES[fingerprint]
 
 
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.M)
@@ -118,9 +184,9 @@ SKIP_DIRS = {".venv", "venv", "node_modules", "__pycache__"}
 # -- local checks ----------------------------------------------------------------
 
 
-def readme_missing(readme: str | None) -> list[str]:
+def readme_missing(readme: str | None, r: UploadRules | None = None) -> list[str]:
     """What the README lacks, in the API's wording. Empty when it passes."""
-    r = rules()
+    r = r or rules()
     text = (readme or "").strip()
     if not text:
         return ["README"]
@@ -135,9 +201,9 @@ def readme_missing(readme: str | None) -> list[str]:
     return missing
 
 
-def description_missing(description: str | None) -> list[str]:
+def description_missing(description: str | None, r: UploadRules | None = None) -> list[str]:
     n = len((description or "").strip())
-    least = rules().min_description
+    least = (r or rules()).min_description
     return [] if n >= least else [f"description too short ({n} of {least} characters)"]
 
 
@@ -216,12 +282,12 @@ def documentation_error(missing: list[str], **extra: Any) -> CommunityCADError:
     )
 
 
-def license_error() -> CommunityCADError:
+def license_error(r: UploadRules | None = None) -> CommunityCADError:
     return CommunityCADError(
         "license_required",
         "A public model needs a licence, and the user must choose it. Show them the options in "
         "`licenses` and ask; don't pick one for them. Nothing was uploaded.",
-        licenses=rules().licenses,
+        licenses=(r or rules()).licenses,
     )
 
 
@@ -378,14 +444,17 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         pictures, README and optional datasheets. Only after the user explicitly said yes and
         chose the visibility, the licence (for public) and whether it's 18+. Nothing is uploaded
         when documentation is missing. Same moderation as the website. Returns the page link."""
-        missing = description_missing(description) + readme_missing(readme_markdown)
-        if not image_paths:
-            missing.append("at least one image")
+        r = await live_rules(api)
+        missing = description_missing(description, r) + readme_missing(readme_markdown, r)
+        if len(image_paths) < r.min_images:
+            # "one" rather than "1" keeps the API's own wording for the usual case.
+            least = "one" if r.min_images == 1 else str(r.min_images)
+            missing.append(f"at least {least} image{'' if r.min_images == 1 else 's'}")
         needs_license = visibility == "public" and not (license or "").strip()
         if missing:
             raise documentation_error(missing, license_required=True if needs_license else None)
         if needs_license:
-            raise license_error()
+            raise license_error(r)
         credit_url = check_source_url(source_url)
         credit_author = (original_author or "").strip() or None
         source = check_model_source(path)
@@ -442,11 +511,12 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         Nothing is sent when the notes or README fall short."""
         ref = model_ref(model_id)
         missing = []
-        least = rules().min_notes
+        r = await live_rules(api)
+        least = r.min_notes
         if len(notes.strip()) < least:
             missing.append(f"version notes too short ({len(notes.strip())} of {least} characters)")
         if readme_markdown is not None:
-            missing += readme_missing(readme_markdown)
+            missing += readme_missing(readme_markdown, r)
         if missing:
             raise documentation_error(missing)
         source = check_model_source(path)
@@ -543,8 +613,9 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             raise CommunityCADError("invalid_request", "Nothing to change: pass at least one field.")
 
         # Before anything is read or sent, so a refused edit changes nothing.
-        missing = (description_missing(description) if description is not None else []) + (
-            readme_missing(readme_markdown) if readme_markdown is not None else []
+        r = await live_rules(api)
+        missing = (description_missing(description, r) if description is not None else []) + (
+            readme_missing(readme_markdown, r) if readme_markdown is not None else []
         )
         if missing:
             raise documentation_error(missing)
@@ -614,7 +685,7 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         if visibility == "public" and "license" not in body:
             now = await current()
             if now is not None and not now.get("license_name"):  # unreadable: let the API decide
-                raise license_error()
+                raise license_error(r)
 
         url = settings.model_url(ref)
         if not body:

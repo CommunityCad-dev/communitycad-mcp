@@ -5,6 +5,7 @@ from io import BytesIO
 import httpx
 import pytest
 
+from communitycad_mcp import uploads as uploads_module
 from communitycad_mcp.token_store import StoredToken, TokenStore
 from communitycad_mcp.uploads import readme_missing
 
@@ -45,6 +46,19 @@ def uploader(settings):
 def account_status(api_mock):
     """Account status is mocked so a stray call would be visible; uploads never need it."""
     return api_mock.get(f"{V1}/account/status").respond(200, json=fixture("account_status_signed_in.json"))
+
+
+@pytest.fixture(autouse=True)
+def upload_rules(api_mock):
+    """The API's own upload rules. Every write tool reads them before checking anything.
+
+    The live rules are cached for the life of the process, so the cache is emptied here:
+    otherwise the first test to read them would answer for all the others.
+    """
+    uploads_module._LIVE_RULES.clear()
+    route = api_mock.get(f"{V1}/models/rules").respond(200, json=fixture("upload_rules.json"))
+    yield route
+    uploads_module._LIVE_RULES.clear()
 
 
 @pytest.fixture
@@ -90,7 +104,12 @@ def model_args(files, **over):
 
 
 def no_requests(api_mock):
-    assert not [c for c in api_mock.calls if not c.request.url.path.endswith("/account/status")], [str(c.request.url) for c in api_mock.calls]
+    """Nothing was sent but the reads a check needs: the account and the upload rules."""
+    assert not [
+        c
+        for c in api_mock.calls
+        if not c.request.url.path.endswith(("/account/status", "/models/rules"))
+    ], [str(c.request.url) for c in api_mock.calls]
 
 
 # -- local checks ------------------------------------------------------------------
@@ -537,3 +556,60 @@ async def test_edit_model_licence_locked(run, api_mock, uploader):
     )
     err = await run.err("edit_model", {"model_id": UUID, "license": "MIT"})
     assert err["code"] == "conflict" and "LICENSE file" in err["message"]
+
+
+# -- live upload rules ---------------------------------------------------------------
+
+
+async def test_live_rules_are_read_and_used_instead_of_the_mirror(run, api_mock, uploader, files, upload_rules):
+    """The API's thresholds win over the mirrored ones."""
+    strict = fixture("upload_rules.json") | {"min_description_chars": 5000}
+    upload_rules.respond(200, json=strict)
+    err = await run.err("upload_model", model_args(files))
+    assert err["code"] == "documentation_missing"
+    assert err["missing"] == [f"description too short ({len(DESCRIPTION)} of 5000 characters)"]
+    assert upload_rules.called
+
+
+async def test_live_rules_are_read_once_per_account(run, api_mock, uploader, files, upload_rules):
+    staging(api_mock)
+    api_mock.post(f"{V1}/models").respond(201, json=fixture("model_created.json"))
+    await run.ok("upload_model", model_args(files))
+    await run.ok("upload_model", model_args(files))
+    assert len(upload_rules.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"status": 500, "json": None},
+        {"status": 401, "json": {"detail": "Not authenticated"}},
+        {"status": 200, "json": {"what": "unexpected"}},
+        {"status": 200, "json": {"readme_sections": [], "licenses": []}},
+    ],
+)
+async def test_rules_that_cant_be_read_fall_back_to_the_mirror(run, api_mock, uploader, files, upload_rules, broken):
+    """Rules are an improvement on the mirror, never a reason to fail an upload."""
+    upload_rules.respond(broken["status"], json=broken["json"])
+    staging(api_mock)
+    create = api_mock.post(f"{V1}/models").respond(201, json=fixture("model_created.json"))
+    out = await run.ok("upload_model", model_args(files))
+    assert create.called and out["page_url"].endswith(UUID)
+
+
+async def test_signed_out_uses_the_mirror_without_asking(run, api_mock, files, upload_rules):
+    """The rules endpoint needs a token, so signed out there is nothing to ask."""
+    err = await run.err("upload_model", model_args(files, description="A clip."))
+    assert err["code"] == "documentation_missing"
+    assert not upload_rules.called
+
+
+async def test_a_heading_only_the_mirror_knows_is_still_accepted(run, api_mock, uploader, upload_rules):
+    """Live headings are added to the mirror's, not swapped for them: the API's wordings
+    are plural ("dimensions") and ours also match a singular heading, so taking both can
+    only accept more. Accepting less would refuse a README the website takes."""
+    from communitycad_mcp.uploads import _parsed_rules
+
+    merged = _parsed_rules(fixture("upload_rules.json"))
+    assert readme_missing(readme_with("Dimensions", "Dimension"), merged) == []
+    assert readme_missing(readme_with("Materials", "Bill of Materials"), merged) == []

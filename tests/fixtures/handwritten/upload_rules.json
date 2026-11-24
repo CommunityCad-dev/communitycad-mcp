@@ -1,0 +1,17 @@
+{
+  "min_description_chars": 80,
+  "min_readme_chars": 400,
+  "min_images": 1,
+  "min_version_notes_chars": 20,
+  "readme_sections": [
+    {"name": "What it is", "accepted_headings": ["what it is", "overview", "about", "description", "introduction", "summary"]},
+    {"name": "Dimensions", "accepted_headings": ["dimensions", "specifications", "specs", "size", "measurements"]},
+    {"name": "How to use", "accepted_headings": ["how to use", "usage", "use", "printing", "print settings", "assembly", "mounting", "installation"]},
+    {"name": "Materials", "accepted_headings": ["materials", "material", "hardware", "bill of materials", "bom", "parts list"]}
+  ],
+  "licenses": ["MIT", "Apache-2.0", "GPL-3.0", "BSD-3-Clause", "CC-BY-4.0", "CC-BY-SA-4.0", "CC0-1.0"],
+  "sourcing_choices": ["auto", "none"],
+  "max_tags": 20,
+  "max_images": 10,
+  "max_datasheets": 5
+}
