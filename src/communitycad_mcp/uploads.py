@@ -18,6 +18,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -138,6 +139,48 @@ def description_missing(description: str | None) -> list[str]:
     n = len((description or "").strip())
     least = rules().min_description
     return [] if n >= least else [f"description too short ({n} of {least} characters)"]
+
+
+# What `own` means: the site won't add its own buy links. There is no parameter for the
+# user's links -- those are added on the website -- so the wording must not imply one.
+# Which choices an account may use isn't fixed, so don't promise all three are available.
+SOURCING_HELP = (
+    "Where to buy the part: auto (let the site find sources), own (don't add the site's "
+    "sources; the user adds their own buy links on the model page afterwards), none. Ask the "
+    "user. If the site refuses the choice, pass on what it says rather than picking another."
+)
+
+# Setting original_author freezes the model's licence, which is the point: it protects
+# work credited to someone else from having its terms changed later. It also means this
+# must never be filled in speculatively.
+ORIGINAL_AUTHOR_HELP = (
+    "Who originally made the design, when the user is re-publishing someone else's work. "
+    "Only ever what the user tells you -- never guessed, and never the user's own name for "
+    "their own work. Setting it locks the model's licence, so it can't be changed afterwards."
+)
+
+
+# Said once a model credits someone else. Whether the lock engages is the site's call, so
+# this says "can" and doesn't promise either way.
+LICENSE_LOCK_NOTE = (
+    " It credits another author, which can lock the licence, so a later licence change may be refused."
+)
+
+
+def check_source_url(raw: str | None) -> str | None:
+    """The page a design came from. Only obvious nonsense is refused here: the site decides
+    what it accepts, and this check must not turn away a link the website would take."""
+    url = (raw or "").strip()
+    if not url:
+        return None
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise CommunityCADError(
+            "invalid_request",
+            f"The source {url!r} isn't a web address. Give the http(s) link to the page the "
+            "design came from, or leave it out. Nothing was uploaded.",
+        )
+    return url
 
 
 def _tag_names(value: Any) -> list[str]:
@@ -324,7 +367,9 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         image_paths: Annotated[list[str], Field(description="At least one picture of the part (JPEG, PNG, GIF or WebP).", max_length=MAX_IMAGES)],
         license: Annotated[str | None, Field(description="SPDX id the user chose, required for public: " + ", ".join(rules().licenses) + ".")] = None,
         tags: Annotated[list[str] | None, Field(max_length=MAX_TAGS)] = None,
-        sourcing: Annotated[Literal["auto", "own", "none"] | None, Field(description="Where to buy it: auto (let the site find it), own (the user's links), none.")] = None,
+        sourcing: Annotated[Literal["auto", "own", "none"] | None, Field(description=SOURCING_HELP)] = None,
+        source_url: Annotated[str | None, Field(description="Where the design came from, when it isn't the user's own work: the page it was downloaded from. Only what the user tells you.")] = None,
+        original_author: Annotated[str | None, Field(description=ORIGINAL_AUTHOR_HELP)] = None,
         image_captions: Annotated[list[str] | None, Field(description="One caption per image, or none.")] = None,
         datasheet_paths: Annotated[list[str] | None, Field(description="PDF datasheets. Attach the part's datasheet when it has one.", max_length=MAX_DATASHEETS)] = None,
         datasheet_titles: Annotated[list[str] | None, Field(description="One title per datasheet, or none.")] = None,
@@ -341,6 +386,8 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             raise documentation_error(missing, license_required=True if needs_license else None)
         if needs_license:
             raise license_error()
+        credit_url = check_source_url(source_url)
+        credit_author = (original_author or "").strip() or None
         source = check_model_source(path)
         images = _typed_files(image_paths, IMAGE_TYPES, "image", "Images")
         captions = _optional_list(image_captions, len(images), "caption")
@@ -365,6 +412,8 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             "license": (license or "").strip() or None,
             "is_mature": is_mature,
             "sourcing": sourcing,
+            "source_url": credit_url,
+            "original_author": credit_author,
             "images": [{"staged_upload": s.ticket, "caption": c} for s, c in zip(staged_images, captions)],
             "datasheets": [{"staged_upload": s.ticket, "title": t} for s, t in zip(staged_sheets, titles)],
         }
@@ -373,7 +422,8 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         out["page_url"] = page(data)
         out["uploaded_file"] = model_file.name
         processing = " It's still processing; previews appear in a few minutes." if data.get("status") == "processing" else ""
-        out["message"] = f"Uploaded as a {data.get('visibility', visibility)} model: {out['page_url']}.{processing}"
+        credit = LICENSE_LOCK_NOTE if credit_author else ""
+        out["message"] = f"Uploaded as a {data.get('visibility', visibility)} model: {out['page_url']}.{processing}{credit}"
         return {k: v for k, v in out.items() if v is not None}
 
     @tool(title="Upload a new version", annotations=WRITE)
@@ -473,19 +523,23 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         ] = False,
         license: Annotated[str | None, Field(description="SPDX id the user chose: " + ", ".join(rules().licenses) + ".")] = None,
         visibility: Annotated[Visibility | None, Field(description="The user's choice.")] = None,
+        source_url: Annotated[str | None, Field(description="Where the design came from, when it isn't the user's own work. Only what the user tells you.")] = None,
+        original_author: Annotated[str | None, Field(description=ORIGINAL_AUTHOR_HELP)] = None,
     ) -> dict:
         """Change details of the user's own model: title, description, README, tags, licence,
-        visibility. Only after the user's explicit yes to the exact change. Tags are added to
-        the ones already there; removing any needs replace_tags and the user's explicit yes.
-        Doesn't use an upload. Nothing can be deleted with these tools."""
+        visibility, and the credit for work that started as someone else's. Only after the
+        user's explicit yes to the exact change. Tags are added to the ones already there;
+        removing any needs replace_tags and the user's explicit yes. Setting original_author
+        locks the licence. Doesn't use an upload. Nothing can be deleted with these tools."""
         ref = model_ref(model_id)
         if tags is None and replace_tags:
             raise CommunityCADError(
                 "invalid_request", "replace_tags needs the `tags` list that should replace them."
             )
-        if not any(v is not None for v in (title, description, readme_markdown, tags, visibility)) and not (
-            license or ""
-        ).strip():
+        if not any(
+            v is not None
+            for v in (title, description, readme_markdown, tags, visibility, source_url, original_author)
+        ) and not (license or "").strip():
             raise CommunityCADError("invalid_request", "Nothing to change: pass at least one field.")
 
         # Before anything is read or sent, so a refused edit changes nothing.
@@ -519,6 +573,10 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             body["license"] = license.strip()
         if visibility is not None:
             body["visibility"] = visibility
+        if source_url is not None:
+            body["source_url"] = check_source_url(source_url)
+        if original_author is not None and original_author.strip():
+            body["original_author"] = original_author.strip()
 
         # The API replaces the whole tag set, so the tags to keep are worked out here
         # first: sending only the new ones would drop every tag the model already had.
@@ -576,5 +634,7 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         note = ""
         if tag_change and tag_change["removed"]:
             note = f" Removed {', '.join(tag_change['removed'])}."
+        if "original_author" in body:
+            note += LICENSE_LOCK_NOTE
         out["message"] = f"Updated {', '.join(out['changed'])}: {out['page_url']}.{note}"
         return {k: v for k, v in out.items() if v is not None}

@@ -261,6 +261,8 @@ async def test_upload_model_stages_then_creates(run, api_mock, uploader, files):
         "license": "CC-BY-4.0",
         "is_mature": False,
         "sourcing": "none",
+        "source_url": None,
+        "original_author": None,
         "images": [{"staged_upload": "stg_example_2", "caption": "Clip on a rail"}],
         "datasheets": [{"staged_upload": "stg_example_3", "title": None}],
     }
@@ -476,6 +478,42 @@ async def test_too_many_tags_refused_before_sending(run, api_mock, uploader):
     patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
     err = await run.err("edit_model", {"model_id": UUID, "tags": ["a", "b", "c"]})
     assert err["code"] == "invalid_request" and "at most 20" in err["message"] and not patch.called
+
+
+async def test_credit_sent_on_upload_and_the_licence_lock_is_mentioned(run, api_mock, uploader, files):
+    staging(api_mock)
+    create = api_mock.post(f"{V1}/models").respond(201, json=fixture("model_created.json"))
+    out = await run.ok(
+        "upload_model",
+        model_args(files, source_url="https://example.org/thing", original_author="Someone Else"),
+    )
+    body = json.loads(create.calls[0].request.content)
+    assert body["source_url"] == "https://example.org/thing" and body["original_author"] == "Someone Else"
+    assert "can lock the licence" in out["message"]
+
+
+async def test_credit_can_be_added_to_an_existing_model(run, api_mock, uploader):
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags())
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    out = await run.ok(
+        "edit_model",
+        {"model_id": UUID, "source_url": "https://example.org/thing", "original_author": "Someone Else"},
+    )
+    assert json.loads(patch.calls[-1].request.content) == {
+        "source_url": "https://example.org/thing",
+        "original_author": "Someone Else",
+    }
+    assert out["changed"] == ["original_author", "source_url"]
+    assert "can lock the licence" in out["message"]
+
+
+@pytest.mark.parametrize("bad", ["not a url", "ftp://example.org/x", "example.org/x", "javascript:alert(1)"])
+async def test_a_source_that_isnt_a_web_address_is_refused_before_anything_is_sent(
+    run, api_mock, uploader, files, bad
+):
+    err = await run.err("upload_model", model_args(files, source_url=bad))
+    assert err["code"] == "invalid_request" and "web address" in err["message"]
+    no_requests(api_mock)
 
 
 async def test_edit_model_local_checks(run, api_mock, uploader):

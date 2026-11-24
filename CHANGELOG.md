@@ -11,7 +11,12 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
+- `upload_model` and `edit_model` take `source_url` and `original_author`, so a model that started as someone else's work can carry its credit. Both come only from what you tell the agent. Crediting another author can lock the model's licence — the protection the credit exists for — so the result says so when it happens.
 - `edit_model` takes `replace_tags`: the given tags become the model's whole tag list and anything else is removed.
+
+### Changed
+
+- `sourcing="own"` is described for what it does: the site won't add its own buy links, and you add yours on the model page afterwards. It previously read as "the user's links", which suggested the agent could send them; there is no way to, and never was. Which sourcing choices an account may use is the site's to decide, so the agent passes on a refusal rather than picking another.
 
 ## [0.1.2] - 2026-11-15
 
