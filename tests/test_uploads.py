@@ -630,3 +630,45 @@ async def test_turning_the_18_plus_flag_off_is_sent_not_dropped(run, api_mock, u
     patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
     await run.ok("edit_model", {"model_id": UUID, "is_mature": False})
     assert json.loads(patch.calls[-1].request.content) == {"is_mature": False}
+
+
+# -- the page schema -----------------------------------------------------------------
+
+
+async def test_page_schema_needs_no_sign_in_and_describes_both_tiers(run, api_mock, upload_rules):
+    """An agent asks what a page needs before trying, and signed out it still answers."""
+    out = await run.ok("page_schema")
+    assert set(out["required"]) == {"description", "readme_markdown", "image_paths", "license", "notes"}
+    assert set(out["suggested"]) == {
+        "tags", "datasheet_paths", "image_captions", "sourcing", "source_url", "original_author",
+    }
+    # Structural arguments are listed apart from the tiers, never as a third tier.
+    assert set(out["always_given"]) == {"path", "title", "visibility", "is_mature"}
+    assert out["rules_from"] == "this client's built-in copy" and not upload_rules.called
+    assert set(out["required"]["readme_markdown"]["sections"]) == {
+        "What it is", "Dimensions", "How to use", "Materials",
+    }
+    assert "CC-BY-4.0" in out["required"]["license"]["choices"]
+
+
+async def test_page_schema_reports_the_live_rules_when_signed_in(run, api_mock, uploader, upload_rules):
+    strict = fixture("upload_rules.json") | {"min_description_chars": 123}
+    upload_rules.respond(200, json=strict)
+    out = await run.ok("page_schema")
+    assert out["rules_from"] == "the CommunityCAD API"
+    assert out["required"]["description"]["rule"] == "at least 123 characters"
+    assert out["suggested"]["sourcing"]["rule"].endswith("this account may use: auto, none")
+
+
+async def test_page_schema_cannot_drift_from_what_upload_model_enforces(run, api_mock, uploader, files, upload_rules):
+    """Whatever the schema calls required must be what a refusal actually lists."""
+    out = await run.ok("page_schema")
+    err = await run.err(
+        "upload_model",
+        model_args(files, description="A clip.", readme_markdown="# Clip\nIt clips.", image_paths=[]),
+    )
+    missing = " ".join(err["missing"])
+    assert out["required"]["description"]["rule"].split()[-2] in missing  # the same threshold
+    assert str(out["required"]["image_paths"]["rule"]).endswith("1") and "image" in missing
+    for section in out["required"]["readme_markdown"]["sections"]:
+        assert f"README section: {section}" in missing

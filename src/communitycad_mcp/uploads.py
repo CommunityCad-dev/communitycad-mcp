@@ -160,6 +160,13 @@ async def live_rules(api: ApiClient) -> UploadRules:
     return _LIVE_RULES[fingerprint]
 
 
+async def rules_in_force(api: ApiClient) -> tuple[UploadRules, bool]:
+    """The rules a check will use, and whether they came from the API rather than the
+    built-in copy -- worth saying out loud, so a drift between the two is visible."""
+    r = await live_rules(api)
+    return r, r is not _LOCAL_RULES
+
+
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.M)
 _MARKUP = re.compile(r"[*_`]+")
 _NUMBERING = re.compile(r"^\d+\s*[.)\-:]*\s*")
@@ -247,6 +254,81 @@ def check_source_url(raw: str | None) -> str | None:
             "design came from, or leave it out. Nothing was uploaded.",
         )
     return url
+
+
+# -- the page schema ---------------------------------------------------------------------
+#
+# What a complete model page needs, as data an agent can ask for before it tries to
+# upload one. Two tiers, settled deliberately and not to be extended: `required` blocks
+# a submission, `suggested` never does. A third "should have" tier was considered and
+# declined. The tool's own structural arguments are listed separately, because they are
+# mandatory parameters rather than documentation rules and must not become a tier.
+
+
+def build_page_schema(r: UploadRules, *, live: bool) -> dict[str, Any]:
+    """The page schema, built from the rules in force so it can never disagree with
+    what `upload_model` actually enforces."""
+    sections = {
+        name: {"accepted_headings": sorted(words), "example": f"## {name}"}
+        for name, words in r.readme_sections.items()
+    }
+    return {
+        "for_tool": "upload_model",
+        "rules_from": "the CommunityCAD API" if live else "this client's built-in copy",
+        "required": {
+            "description": {
+                "rule": f"at least {r.min_description} characters",
+                "why": "what the part is, from what the user and the CAD actually say",
+            },
+            "readme_markdown": {
+                "rule": f"at least {r.min_readme} characters, with a heading for each section below",
+                "sections": sections,
+                "why": "someone deciding whether the part fits reads this first",
+            },
+            "image_paths": {
+                "rule": f"at least {r.min_images}",
+                "why": "a page with no picture of the part is not usable",
+            },
+            "license": {
+                "rule": "required when visibility is public; optional when private",
+                "choices": dict(r.licenses),
+                "why": "the user must choose it; never pick one for them",
+            },
+            "notes": {
+                "rule": f"at least {r.min_notes} characters, on upload_version only",
+                "why": "what changed, so the version history means something",
+            },
+        },
+        "suggested": {
+            "tags": {"rule": f"up to {MAX_TAGS}", "why": "how the part gets found"},
+            "datasheet_paths": {
+                "rule": f"up to {MAX_DATASHEETS} PDFs",
+                "why": "attach the part's datasheet when it has one; its text becomes searchable",
+            },
+            "image_captions": {"rule": "one per image", "why": "says what each picture shows"},
+            "sourcing": {
+                "rule": "auto, own or none"
+                + (f"; this account may use: {', '.join(r.sourcing_choices)}" if r.sourcing_choices else ""),
+                "why": "whether the site adds its own buy links",
+            },
+            "source_url": {"rule": "a web address", "why": "where the design came from, if not the user's own"},
+            "original_author": {
+                "rule": "a name, only from what the user says",
+                "why": "credits the original maker; setting it can lock the licence",
+            },
+        },
+        "always_given": {
+            "path": "the CAD file or a folder to zip",
+            "title": "3 to 200 characters",
+            "visibility": "public or private, the user's explicit choice",
+            "is_mature": "18+ or not, the user's explicit answer",
+        },
+        "notes": [
+            "Missing anything under `required` means nothing is uploaded and nothing is used.",
+            "Nothing under `suggested` ever blocks an upload.",
+            "Never invent dimensions or a licence: ask the user.",
+        ],
+    }
 
 
 def _tag_names(value: Any) -> list[str]:
@@ -406,6 +488,7 @@ async def stage(api: ApiClient, path: Path) -> Staged:
 
 # -- tools ------------------------------------------------------------------------------
 
+READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 
@@ -417,6 +500,16 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
 
     def page(data: dict[str, Any]) -> str | None:
         return data.get("page_url") or (settings.model_url(data["uuid"]) if data.get("uuid") else None)
+
+    @tool(title="What a page needs", annotations=READ_ONLY)
+    @tool_errors
+    async def page_schema() -> dict:
+        """What a complete CommunityCAD model page needs, before trying to upload one:
+        which fields block a submission and which only improve the page, with the rule and
+        the reason for each, the licences to offer and the README sections. Read this first
+        when the user wants to publish something. Needs no permission and uploads nothing."""
+        r, live = await rules_in_force(api)
+        return build_page_schema(r, live=live)
 
     @tool(title="Upload a model", annotations=WRITE)
     @tool_errors

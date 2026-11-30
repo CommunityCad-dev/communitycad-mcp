@@ -13,7 +13,8 @@ ALL = WORKING | {
     "get_company", "search_companies", "get_creator", "find_similar", "show_images",
 }
 UPLOADS = {"upload_model", "upload_version", "add_images", "add_datasheets", "edit_model"}
-ALL = ALL | UPLOADS
+# Read-only, and needs no upload permission: an agent asks what a page needs before it tries.
+ALL = ALL | UPLOADS | {"page_schema"}
 
 
 async def test_tool_list(settings):
@@ -90,3 +91,16 @@ def test_upload_rules_are_stated():
     assert "never invent dimensions" in flat and "datasheet when it has one" in flat
     assert "uploads are left today" not in flat and "give the user the page link" in flat and "can't delete anything" in flat
     assert "upload draft" not in flat
+
+
+async def test_page_schema_resource_is_served_without_signing_in(settings, api_mock):
+    """A static resource, so a client can read what a page needs before any sign-in."""
+    import json
+
+    async with Client(build_server(settings)) as c:
+        uris = {str(r.uri) for r in (await c.list_resources()).resources}
+        assert "communitycad://page-schema" in uris
+        res = await c.read_resource("communitycad://page-schema")
+    schema = json.loads(res.contents[0].text)
+    assert schema["for_tool"] == "upload_model"
+    assert "description" in schema["required"] and "tags" in schema["suggested"]
