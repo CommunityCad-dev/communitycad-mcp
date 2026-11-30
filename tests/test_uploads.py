@@ -551,6 +551,7 @@ async def test_edit_model_local_checks(run, api_mock, uploader):
 
 
 async def test_edit_model_licence_locked(run, api_mock, uploader):
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags())
     api_mock.patch(f"{V1}/models/{UUID}").respond(
         409, json={"error": "license_locked", "detail": "The licence comes from the LICENSE file in the model's ZIP; change it there."}
     )
@@ -672,3 +673,72 @@ async def test_page_schema_cannot_drift_from_what_upload_model_enforces(run, api
     assert str(out["required"]["image_paths"]["rule"]).endswith("1") and "image" in missing
     for section in out["required"]["readme_markdown"]["sections"]:
         assert f"README section: {section}" in missing
+
+
+# -- the suggested tier, reported and never enforced ---------------------------------
+
+
+async def test_a_sparse_upload_succeeds_and_says_what_would_improve_it(run, api_mock, uploader, files):
+    staging(api_mock)
+    api_mock.post(f"{V1}/models").respond(201, json=fixture("model_created.json"))
+    out = await run.ok("upload_model", model_args(files))
+    assert out["page_url"].endswith(UUID)  # it went through
+    assert out["suggested"] == [
+        "no tags, so it is harder to find",
+        "no datasheet attached",
+        "no captions on the pictures",
+        "no sourcing choice, so the site won't add buy links",
+        "no link to where the design came from",
+        "no original author credited",
+    ]
+    # Never mistakable for the blocking list.
+    assert "missing" not in out and "documentation" not in out["message"]
+
+
+async def test_a_complete_page_is_not_nagged(run, api_mock, uploader, files):
+    staging(api_mock)
+    api_mock.post(f"{V1}/models").respond(201, json=fixture("model_created.json"))
+    out = await run.ok(
+        "upload_model",
+        model_args(
+            files, tags=["din-rail"], datasheet_paths=[str(files / "sheet.pdf")],
+            image_captions=["On a rail"], sourcing="none",
+            source_url="https://example.org/x", original_author="Someone Else",
+        ),
+    )
+    assert "suggested" not in out
+
+
+async def test_editing_an_incomplete_page_says_what_is_still_missing(run, api_mock, uploader):
+    """An edit is not the moment to start refusing a page that was already like this."""
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(
+        200, json={"uuid": UUID, "license_name": "MIT", "tags": ["din"], "datasheet_count": 0,
+                   "images": [{"url": "u", "caption": None}], "source_url": None, "original_author": None},
+    )
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    out = await run.ok("edit_model", {"model_id": UUID, "title": "A better title"})
+    assert patch.called and out["changed"] == ["title"]
+    assert out["suggested"] == [
+        "no datasheet attached",
+        "no captions on the pictures",
+        "no link to where the design came from",
+        "no original author credited",
+    ]
+
+
+async def test_what_the_edit_fixes_is_not_still_reported(run, api_mock, uploader):
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(
+        200, json={"uuid": UUID, "tags": ["din"], "datasheet_count": 1,
+                   "images": [{"caption": "x"}], "source_url": None, "original_author": None},
+    )
+    api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    out = await run.ok("edit_model", {"model_id": UUID, "source_url": "https://example.org/x"})
+    assert out["suggested"] == ["no original author credited"]
+
+
+async def test_suggested_fields_are_the_schema_s_own(run, api_mock, upload_rules):
+    """The notes and the schema must name the same fields, or one of them is lying."""
+    from communitycad_mcp.uploads import SUGGESTED_NOTES
+
+    out = await run.ok("page_schema")
+    assert set(SUGGESTED_NOTES) == set(out["suggested"])

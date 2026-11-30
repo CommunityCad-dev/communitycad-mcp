@@ -331,6 +331,39 @@ def build_page_schema(r: UploadRules, *, live: bool) -> dict[str, Any]:
     }
 
 
+# Suggested-tier fields and what to say when a page hasn't got one. The keys are the
+# schema's own field names, so the two can't drift; a test pins that. None of this ever
+# blocks anything -- it is what would make a page better, said once, after it worked.
+SUGGESTED_NOTES = {
+    "tags": "no tags, so it is harder to find",
+    "datasheet_paths": "no datasheet attached",
+    "image_captions": "no captions on the pictures",
+    "sourcing": "no sourcing choice, so the site won't add buy links",
+    "source_url": "no link to where the design came from",
+    "original_author": "no original author credited",
+}
+
+
+def suggested_for_upload(**given: Any) -> list[str]:
+    """What the upload left out of the suggested tier, in the schema's field order."""
+    return [note for field, note in SUGGESTED_NOTES.items() if not given.get(field)]
+
+
+def suggested_for_model(model: Mapping[str, Any]) -> list[str]:
+    """The same, read off a model as the API returns it. `sourcing` isn't in a model's
+    details, so it is not guessed at -- an unreportable field is left unreported."""
+    images = model.get("images") or []
+    have = {
+        "tags": bool(model.get("tags")),
+        "datasheet_paths": bool(model.get("datasheet_count") or model.get("datasheets")),
+        "image_captions": bool(images) and all(i.get("caption") for i in images if isinstance(i, dict)),
+        "sourcing": True,
+        "source_url": bool(model.get("source_url")),
+        "original_author": bool(model.get("original_author")),
+    }
+    return [note for field, note in SUGGESTED_NOTES.items() if not have[field]]
+
+
 def _tag_names(value: Any) -> list[str]:
     """A model's tags as the API returns them: plain strings, or objects with a name."""
     names = []
@@ -583,6 +616,12 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         out = {k: data.get(k) for k in ("id", "uuid", "visibility", "status", "created_via")}
         out["page_url"] = page(data)
         out["uploaded_file"] = model_file.name
+        suggested = suggested_for_upload(
+            tags=tags, datasheet_paths=datasheet_paths, image_captions=image_captions,
+            sourcing=sourcing, source_url=credit_url, original_author=credit_author,
+        )
+        if suggested:
+            out["suggested"] = suggested
         processing = " It's still processing; previews appear in a few minutes." if data.get("status") == "processing" else ""
         credit = LICENSE_LOCK_NOTE if credit_author else ""
         out["message"] = f"Uploaded as a {data.get('visibility', visibility)} model: {out['page_url']}.{processing}{credit}"
@@ -725,7 +764,11 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             if model is None and not unreadable:
                 try:
                     model = await api.model(ref)
-                except CommunityCADError:
+                except Exception:  # noqa: BLE001
+                    # Everything, deliberately. This read only ever improves the answer --
+                    # merging tags, checking a licence, saying what the page still lacks --
+                    # and must never be the reason an edit the user asked for fails. Callers
+                    # that cannot work without it (the tag merge) check `unreadable`.
                     unreadable = True
             return model
 
@@ -790,11 +833,17 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
                 raise license_error(r)
 
         url = settings.model_url(ref)
+        # What the page still lacks, after the change. Reported, never enforced: an edit
+        # is not the moment to start refusing a page that was already like this.
+        now = await current()
+        suggested = suggested_for_model({**now, **body} if now else body) if now else []
+
         if not body:
             return {
                 "page_url": url,
                 "changed": [],
                 **({"tags": tag_change} if tag_change else {}),
+                **({"suggested": suggested} if suggested else {}),
                 "message": f"Nothing needed changing; the model already reads that way: {url}.",
             }
 
@@ -804,6 +853,8 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         out["changed"] = sorted(body)
         if tag_change:
             out["tags"] = tag_change
+        if suggested:
+            out["suggested"] = suggested
         note = ""
         if tag_change and tag_change["removed"]:
             note = f" Removed {', '.join(tag_change['removed'])}."
