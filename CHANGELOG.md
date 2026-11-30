@@ -13,6 +13,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 - Upload checks now use the rules the API itself enforces, read from `GET /v1/models/rules`: the length thresholds, the README section headings and every wording that satisfies them, the licence list, and the sourcing choices your account may use. They are read once per account per session. The built-in copy stays as a fallback, so uploads still work signed out, offline, or if the response isn't understood, and where the two disagree the more permissive one is used — this client should never refuse a model the website would accept.
 - `upload_model` and `edit_model` take `source_url` and `original_author`, so a model that started as someone else's work can carry its credit. Both come only from what you tell the agent. Crediting another author can lock the model's licence — the protection the credit exists for — so the result says so when it happens.
+- `edit_model` can change the 18+ flag and sourcing, which were previously only settable when a model was first uploaded. Each needs your explicit yes to that exact change.
 - `edit_model` takes `replace_tags`: the given tags become the model's whole tag list and anything else is removed.
 
 ### Changed

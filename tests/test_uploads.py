@@ -613,3 +613,20 @@ async def test_a_heading_only_the_mirror_knows_is_still_accepted(run, api_mock, 
     merged = _parsed_rules(fixture("upload_rules.json"))
     assert readme_missing(readme_with("Dimensions", "Dimension"), merged) == []
     assert readme_missing(readme_with("Materials", "Bill of Materials"), merged) == []
+
+
+async def test_the_18_plus_flag_and_sourcing_can_be_corrected_after_upload(run, api_mock, uploader):
+    """Both were create-only on the API; they are accepted on edit now."""
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags())
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    out = await run.ok("edit_model", {"model_id": UUID, "is_mature": True, "sourcing": "none"})
+    assert json.loads(patch.calls[-1].request.content) == {"is_mature": True, "sourcing": "none"}
+    assert out["changed"] == ["is_mature", "sourcing"]
+
+
+async def test_turning_the_18_plus_flag_off_is_sent_not_dropped(run, api_mock, uploader):
+    """False is a real change, so it must not be mistaken for "not given"."""
+    api_mock.get(f"{V1}/catalog/models/{UUID}").respond(200, json=has_tags())
+    patch = api_mock.patch(f"{V1}/models/{UUID}").respond(200, json=fixture("model_edited.json"))
+    await run.ok("edit_model", {"model_id": UUID, "is_mature": False})
+    assert json.loads(patch.calls[-1].request.content) == {"is_mature": False}

@@ -595,10 +595,12 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
         visibility: Annotated[Visibility | None, Field(description="The user's choice.")] = None,
         source_url: Annotated[str | None, Field(description="Where the design came from, when it isn't the user's own work. Only what the user tells you.")] = None,
         original_author: Annotated[str | None, Field(description=ORIGINAL_AUTHOR_HELP)] = None,
+        is_mature: Annotated[bool | None, Field(description="18+ (adult content, firearms or firearm parts, graphic content). Only with the user's explicit yes to this exact change; never decided for them.")] = None,
+        sourcing: Annotated[Literal["auto", "own", "none"] | None, Field(description=SOURCING_HELP)] = None,
     ) -> dict:
         """Change details of the user's own model: title, description, README, tags, licence,
-        visibility, and the credit for work that started as someone else's. Only after the
-        user's explicit yes to the exact change. Tags are added to the ones already there;
+        visibility, the credit for work that started as someone else's, the 18+ flag and
+        sourcing. Only after the user's explicit yes to the exact change. Tags are added to the ones already there;
         removing any needs replace_tags and the user's explicit yes. Setting original_author
         locks the licence. Doesn't use an upload. Nothing can be deleted with these tools."""
         ref = model_ref(model_id)
@@ -608,7 +610,8 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             )
         if not any(
             v is not None
-            for v in (title, description, readme_markdown, tags, visibility, source_url, original_author)
+            for v in (title, description, readme_markdown, tags, visibility, source_url,
+                      original_author, is_mature, sourcing)
         ) and not (license or "").strip():
             raise CommunityCADError("invalid_request", "Nothing to change: pass at least one field.")
 
@@ -648,6 +651,12 @@ def register(mcp, api: ApiClient, settings: Settings, tool_errors, model_ref) ->
             body["source_url"] = check_source_url(source_url)
         if original_author is not None and original_author.strip():
             body["original_author"] = original_author.strip()
+        if is_mature is not None:
+            body["is_mature"] = is_mature
+        if sourcing is not None:
+            # Which choices the account may use is the site's call, so it isn't checked
+            # here: a refusal from the API carries its own reason.
+            body["sourcing"] = sourcing
 
         # The API replaces the whole tag set, so the tags to keep are worked out here
         # first: sending only the new ones would drop every tag the model already had.
