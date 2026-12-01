@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Fixed
 
 - `edit_model` no longer drops a model's other tags. Tags are added to the ones already on the model, so "add a tag" keeps the rest; the result lists which tags were added, kept and removed. Replacing the whole set still works, but only with the new `replace_tags`. When the current tags can't be read, adding fails instead of overwriting them.
@@ -63,7 +65,8 @@ First public release.
 - Claude Code plugin marketplace in this repository, with a `find-a-part` skill.
 - Claude Desktop extension (`.mcpb`) attached to each GitHub release.
 
-[Unreleased]: https://github.com/CommunityCad-dev/communitycad-mcp/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/CommunityCad-dev/communitycad-mcp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/CommunityCad-dev/communitycad-mcp/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/CommunityCad-dev/communitycad-mcp/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/CommunityCad-dev/communitycad-mcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/CommunityCad-dev/communitycad-mcp/releases/tag/v0.1.0
